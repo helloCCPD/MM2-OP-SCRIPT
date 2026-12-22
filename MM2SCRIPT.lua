@@ -1,5 +1,5 @@
 -- MM2 Ultimate Script - By HelloCCPD
--- Updated: Fling core replaced with proven SkidFling method + expanded fling features
+-- Updated: Fling core unified into one pinned engine (all 6 methods), auto-grab gun rebuilt with touch interests
 
 local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
 
@@ -33,10 +33,10 @@ local KillAuraEnabled = false
 local KillAuraRange = 1000
 
 -- ==================== FLING VARIABLES ====================
-local FlingMethod = "Classic"       -- Classic (SkidFling) | Spin | Velocity | CFrame | BodyVelocity | Network
-local FlingPower = 100000           -- only used by the non-Classic fallback methods
-local FlingDuration = 2             -- how long a single fling lasts (seconds)
-local FlingOffsetY = -1             -- sink depth for fallback methods
+local FlingMethod = "Classic"       -- Classic | Spin | Velocity | CFrame | BodyVelocity | Network
+local FlingPower = 100000           -- base magnitude; scales per-method internally
+local FlingDuration = 2
+local FlingOffsetY = -1.5
 local FlingLoopEnabled = false
 local FlingLoopTargetName = "All Players"
 local FlingLoopThread = nil
@@ -47,12 +47,16 @@ local ClickFlingConnection = nil
 local ClickFlingHighlights = {}
 local TouchFlingEnabled = false
 local TouchFlingConnection = nil
+local TouchFlingCooldown = 0.8
+local NextTouchFling = 0
 local AntiFlingEnabled = false
 local AntiFlingConnection = nil
 local AntiFlingThreshold = 300
 local CharacterBoostEnabled = false
 local IsFlinging = false
-local FallenPartsHeightSaved = nil
+local FlingSession = nil
+local AutoGrabOnlyIfUnarmed = true
+local AutoGrabAnnounced = false
 -- ========================================================
 
 -- Aimbot Variables
@@ -147,7 +151,7 @@ local MiscTab = Window:CreateTab("⚙️ Misc", "settings")
 -- Notification
 Rayfield:Notify({
     Title = "MM2 Ultimate Loaded!",
-    Content = "Invisibility toggle updated!",
+    Content = "Fling engine & auto-grab rewritten!",
     Duration = 6.5,
     Image = "check",
 })
@@ -518,7 +522,7 @@ local function EnableInvisibility()
         end
 
         -- Ensure walking over dropped gun picks it up immediately while invisible
-        for _, obj in pairs(Workspace:GetDescendants()) do
+        for _, obj in pairs(Workspace:GetChildren()) do
             if obj:IsA("BasePart") and (obj.Name == "GunDrop" or obj.Name == "DroppedGun" or obj.Name == "Gun") then
                 if (hRoot.Position - obj.Position).Magnitude <= 6.5 then
                     if typeof(firetouchinterest) == "function" then
@@ -745,46 +749,120 @@ local function UpdateRoles()
 end
 
 -- ==================== GUN DETECTION & GRAB ====================
+-- MM2 puts the drop directly under Workspace as a part named "GunDrop" and
+-- removes it the moment the server processes a TouchInterest, so a CFrame
+-- write alone is not enough - every grab also fires touchinterest.
+
+local GUN_NAMES = {
+    GunDrop = true,
+    DroppedGun = true,
+    GunPart = true,
+    DroppedGunPart = true,
+}
+
+local function IsGunPart(obj)
+    return obj ~= nil and obj.Parent ~= nil and obj:IsA("BasePart") and GUN_NAMES[obj.Name] == true
+end
 
 local function FindDroppedGun()
+    for _, obj in pairs(Workspace:GetChildren()) do
+        if IsGunPart(obj) then return obj end
+    end
     for _, obj in pairs(Workspace:GetDescendants()) do
-        if obj:IsA("BasePart") and (obj.Name == "GunDrop" or obj.Name == "DroppedGun" or obj.Name == "Gun") then
-            return obj
-        end
+        if IsGunPart(obj) then return obj end
     end
     return nil
 end
 
-local function GrabGun()
+local function IsArmed()
+    local char = LocalPlayer.Character
+    if char and (char:FindFirstChild("Gun") or char:FindFirstChild("GunDrop")) then return true end
+    local pack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if pack and pack:FindFirstChild("Gun") then return true end
+    return false
+end
+
+local function FireTouch(gun, hRoot)
+    if typeof(firetouchinterest) ~= "function" or not gun or not gun.Parent or not hRoot then return end
+    pcall(function()
+        firetouchinterest(hRoot, gun, 0)
+        firetouchinterest(hRoot, gun, 1)
+    end)
+end
+
+local function MoveOntoGun(gun)
+    local char, hRoot = GetCharacter()
+    if not char or not hRoot or not gun or not gun.Parent then return false end
+    local dest = gun.CFrame * CFrame.new(0, 1.5, 0)
+    hRoot.CFrame = dest
+    hRoot.AssemblyLinearVelocity = Vector3.zero
+    hRoot.AssemblyAngularVelocity = Vector3.zero
+    if InvisibilityEnabled then
+        InvisLastMapCFrame = dest
+        InvisLastMapVelocity = Vector3.zero
+    end
+    FireTouch(gun, hRoot)
+    return true
+end
+
+local function GrabGun(quiet)
     local gun = FindDroppedGun()
-    if gun then
-        local success = SafeTeleport(gun.CFrame)
-        if success then
-            Rayfield:Notify({ Title = "Gun Teleport", Content = "Teleported to dropped gun!", Duration = 3, Image = "crosshair" })
+    if not gun then
+        if not quiet then
+            Rayfield:Notify({ Title = "Error", Content = "No dropped gun found on the map!", Duration = 3, Image = "x" })
         end
-        return success
-    else
-        Rayfield:Notify({ Title = "Error", Content = "No dropped gun found on the map!", Duration = 3, Image = "x" })
         return false
     end
+    if not MoveOntoGun(gun) then
+        if not quiet then
+            Rayfield:Notify({ Title = "Error", Content = "Character not ready!", Duration = 3, Image = "x" })
+        end
+        return false
+    end
+    -- re-touch one frame later in case the first interest was dropped
+    task.delay(0.12, function()
+        local _, hRoot = GetCharacter()
+        if hRoot and gun.Parent then FireTouch(gun, hRoot) end
+    end)
+    if not quiet then
+        Rayfield:Notify({ Title = "Gun Grab", Content = "Moved onto the dropped gun!", Duration = 3, Image = "crosshair" })
+    end
+    return true
 end
 
 local AutoGrabConnection = nil
+local LastAutoGrab = 0
+
 local function StartAutoGrabGun()
-    if AutoGrabConnection then AutoGrabConnection:Disconnect() AutoGrabConnection = nil end
-    
+    if AutoGrabConnection then
+        AutoGrabConnection:Disconnect()
+        AutoGrabConnection = nil
+    end
+    AutoGrabAnnounced = false
+
     AutoGrabConnection = RunService.Heartbeat:Connect(function()
         if not AutoGrabGunEnabled then return end
+        if IsFlinging or FlyEnabled then return end
+        if os.clock() - LastAutoGrab < 0.1 then return end
+        LastAutoGrab = os.clock()
+
         local gun = FindDroppedGun()
-        if gun then
-            local char, hrp = GetCharacter()
-            if hrp then
-                hrp.CFrame = gun.CFrame
-                if InvisibilityEnabled then
-                    InvisLastMapCFrame = gun.CFrame
-                end
-            end
+        if not gun then
+            AutoGrabAnnounced = false
+            return
         end
+        if AutoGrabOnlyIfUnarmed and IsArmed() then return end
+        if not MoveOntoGun(gun) then return end
+
+        if not AutoGrabAnnounced then
+            AutoGrabAnnounced = true
+            Rayfield:Notify({ Title = "Auto Grab", Content = "Dropped gun detected - locking on!", Duration = 2.5, Image = "crosshair" })
+        end
+
+        task.defer(function()
+            local _, hRoot = GetCharacter()
+            if AutoGrabGunEnabled and gun.Parent and hRoot then FireTouch(gun, hRoot) end
+        end)
     end)
 end
 
@@ -793,6 +871,7 @@ local function StopAutoGrabGun()
         AutoGrabConnection:Disconnect()
         AutoGrabConnection = nil
     end
+    AutoGrabAnnounced = false
 end
 
 -- ==================== COMBAT: KNIFE KILL AURA & FLING KILLING ====================
@@ -827,297 +906,264 @@ local function TriggerKnifeAttack(targetChar)
 end
 
 -- ---------------------------------------------------------------
--- FLING CORE
--- Primary method = "Classic" (SkidFling from zqyDSUWX / K1LAS1K)
--- Fallback methods: Spin, Velocity, CFrame, BodyVelocity, Network
+-- FLING CORE (rewritten)
+-- One engine, six deliveries. The pin (re-writing the character onto
+-- the target every step) is what makes MM2 register the hit; the methods
+-- only change how velocity / rotation / replication is delivered.
 -- ---------------------------------------------------------------
 
-local function GetOtherPlayersList()
+local function GetOtherPlayersList(requireAlive)
     local list = {}
     for _, plr in pairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
-            table.insert(list, plr)
+        if plr ~= LocalPlayer and plr.Character then
+            local h = plr.Character:FindFirstChildOfClass("Humanoid")
+            if plr.Character:FindFirstChild("HumanoidRootPart") and (not requireAlive or (h and h.Health > 0)) then
+                table.insert(list, plr)
+            end
         end
     end
     return list
 end
 
-local function RestoreFlingCollision(char)
+local function GetFlingAnchor(tChar)
+    if not tChar or not tChar.Parent then return nil, nil end
+    local tHum = tChar:FindFirstChildOfClass("Humanoid")
+    if tHum and tHum.Health <= 0 then return nil, nil end
+    local tRoot = (tHum and tHum.RootPart) or tChar:FindFirstChild("HumanoidRootPart") or tChar:FindFirstChild("Head")
+    return tRoot, tHum
+end
+
+local function PinCharacter(char, hRoot, cf)
+    if hRoot.Parent then hRoot.CFrame = cf end
+    if char.Parent then
+        local ok = pcall(function() char:PivotTo(cf) end)
+        if not ok then pcall(function() char:SetPrimaryPartCFrame(cf) end) end
+    end
+end
+
+local function ZeroAssembly(char)
     if not char then return end
-    for _, part in pairs(char:GetDescendants()) do
-        if part:IsA("BasePart") then
-            if NoclipEnabled then
-                part.CanCollide = false
-            else
-                part.CanCollide = (part.Name == "HumanoidRootPart" or part.Name == "Torso" or part.Name == "UpperTorso" or part.Name == "LowerTorso" or part.Name == "Head")
-            end
+    for _, p in pairs(char:GetChildren()) do
+        if p:IsA("BasePart") then
+            p.AssemblyLinearVelocity = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
         end
     end
 end
 
--- === CLASSIC SKIDFLING (the fix) ===
-local function SkidFling(targetPlayer, duration)
-    local char, hrp, hum = GetCharacter()
-    if not char or not hrp or not hum then return false end
-
-    local TCharacter = targetPlayer.Character
-    if not TCharacter then return false end
-
-    local THumanoid = TCharacter:FindFirstChildOfClass("Humanoid")
-    local TRootPart = THumanoid and THumanoid.RootPart
-    local THead = TCharacter:FindFirstChild("Head")
-    local Accessory = TCharacter:FindFirstChildOfClass("Accessory")
-    local Handle = Accessory and Accessory:FindFirstChild("Handle")
-
-    local BasePart = TRootPart or THead or Handle
-    if not BasePart then return false end
-
-    if THumanoid and THumanoid.Sit then
-        Rayfield:Notify({ Title = "Fling", Content = targetPlayer.Name .. " is sitting!", Duration = 2, Image = "x" })
-    end
-
-    if FallenPartsHeightSaved == nil then
-        FallenPartsHeightSaved = Workspace.FallenPartsDestroyHeight
-    end
-
-    -- Equip knife so the fling actually kills
-    local knife = char:FindFirstChild("Knife") or (LocalPlayer.Backpack and LocalPlayer.Backpack:FindFirstChild("Knife"))
-    if knife and knife.Parent == LocalPlayer.Backpack then
-        knife.Parent = char
-    end
-
-    local oldPos
-    if hrp.Velocity.Magnitude < 50 then
-        oldPos = hrp.CFrame
-    end
-
-    -- Look at the target during the fling (unless invis/spectate controls the camera)
-    if not InvisibilityEnabled and not SpectateConnection then
-        if THead then
-            Workspace.CurrentCamera.CameraSubject = THead
-        elseif Handle then
-            Workspace.CurrentCamera.CameraSubject = Handle
-        elseif THumanoid then
-            Workspace.CurrentCamera.CameraSubject = THumanoid
-        end
-    end
-
-    local function FPos(bp, pos, ang)
-        local cf = CFrame.new(bp.Position) * pos * ang
-        hrp.CFrame = cf
-        char:SetPrimaryPartCFrame(cf)
-        hrp.Velocity = Vector3.new(9e7, 9e7 * 10, 9e7)
-        hrp.RotVelocity = Vector3.new(9e8, 9e8, 9e8)
-        if InvisibilityEnabled then
-            InvisLastMapCFrame = cf
-            InvisLastMapVelocity = Vector3.new(0, 0, 0)
-        end
-    end
-
-    Workspace.FallenPartsDestroyHeight = 0 / 0
-
-    local BV = Instance.new("BodyVelocity")
-    BV.Name = "FlingBV"
-    BV.Parent = hrp
-    BV.Velocity = Vector3.new(0, 0, 0)
-    BV.MaxForce = Vector3.new(9e9, 9e9, 9e9)
-
-    hum:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
-
-    local TimeToWait = duration or FlingDuration
-    local t = tick()
-    local Angle = 0
-    repeat
-        if hrp and hrp.Parent and THumanoid then
-            if BasePart.Velocity.Magnitude < 50 then
-                Angle = Angle + 100
-                local mv = THumanoid.MoveDirection * BasePart.Velocity.Magnitude / 1.25
-                FPos(BasePart, CFrame.new(0, 1.5, 0) + mv, CFrame.Angles(math.rad(Angle), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, -1.5, 0) + mv, CFrame.Angles(math.rad(Angle), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, 1.5, 0) + mv, CFrame.Angles(math.rad(Angle), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, -1.5, 0) + mv, CFrame.Angles(math.rad(Angle), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, 1.5, 0) + THumanoid.MoveDirection, CFrame.Angles(math.rad(Angle), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, -1.5, 0) + THumanoid.MoveDirection, CFrame.Angles(math.rad(Angle), 0, 0)) task.wait()
+local function SetFlingCollision(char, during)
+    if not char then return end
+    for _, p in pairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
+            if during then
+                p.CanCollide = false
             else
-                FPos(BasePart, CFrame.new(0, 1.5, THumanoid.WalkSpeed), CFrame.Angles(math.rad(90), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, -1.5, -THumanoid.WalkSpeed), CFrame.Angles(0, 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, 1.5, THumanoid.WalkSpeed), CFrame.Angles(math.rad(90), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(90), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, -1.5, 0), CFrame.Angles(math.rad(90), 0, 0)) task.wait()
-                FPos(BasePart, CFrame.new(0, -1.5, 0), CFrame.Angles(0, 0, 0)) task.wait()
+                p.CanCollide = (not NoclipEnabled) and (p.Name == "HumanoidRootPart" or p.Name == "Torso" or p.Name == "UpperTorso" or p.Name == "LowerTorso" or p.Name == "Head")
             end
-        end
-    until (t + TimeToWait < tick()) or (not IsFlinging)
-
-    BV:Destroy()
-    hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
-
-    -- Restore camera
-    if not SpectateConnection then
-        if InvisibilityEnabled and InvisOutlineHumanoid then
-            Workspace.CurrentCamera.CameraSubject = InvisOutlineHumanoid
-        else
-            Workspace.CurrentCamera.CameraSubject = hum
+            p.CanTouch = true
         end
     end
+end
 
-    -- Reset character back to where it was
-    if oldPos then
-        local resetStart = tick()
-        repeat
-            hrp.CFrame = oldPos * CFrame.new(0, .5, 0)
-            char:SetPrimaryPartCFrame(oldPos * CFrame.new(0, .5, 0))
-            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-            for _, part in pairs(char:GetChildren()) do
-                if part:IsA("BasePart") then
-                    part.Velocity, part.RotVelocity = Vector3.new(), Vector3.new()
+local function FlingHit(char, hRoot, anchor, offset, spin, lin, ang)
+    PinCharacter(char, hRoot, anchor.CFrame * offset * spin)
+    local bv = hRoot:FindFirstChild("FlingBV")
+    local bav = hRoot:FindFirstChild("FlingBAV")
+    if bv and bav then
+        bv.Velocity = Vector3.new(lin, lin * 10, lin)
+        bav.AngularVelocity = Vector3.new(ang, ang, ang)
+        return
+    end
+    hRoot.AssemblyLinearVelocity = Vector3.new(lin, lin * 10, lin)
+    hRoot.AssemblyAngularVelocity = Vector3.new(ang, ang, ang)
+end
+
+local function EndFling(session, silent)
+    IsFlinging = false
+    local char, hRoot, hum = GetCharacter()
+
+    if hRoot and hRoot.Parent then
+        for _, c in pairs(hRoot:GetChildren()) do
+            if c.Name == "FlingBV" or c.Name == "FlingBAV" then c:Destroy() end
+        end
+    end
+    if char then
+        SetFlingCollision(char, false)
+        ZeroAssembly(char)
+    end
+    if hum then
+        pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true) end)
+    end
+
+    if session then
+        Workspace.FallenPartsDestroyHeight = session.savedHeight
+        if session.startCF and hRoot and hRoot.Parent then
+            local deadline = os.clock() + 2
+            repeat
+                if not hRoot.Parent then break end
+                local cf = session.startCF * CFrame.new(0, .5, 0)
+                hRoot.CFrame = cf
+                if char and char.Parent then pcall(function() char:PivotTo(cf) end) end
+                if hum then hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+                ZeroAssembly(char)
+                if InvisibilityEnabled then
+                    InvisLastMapCFrame = cf
+                    InvisLastMapVelocity = Vector3.zero
                 end
-            end
-            if InvisibilityEnabled then
-                InvisLastMapCFrame = oldPos * CFrame.new(0, .5, 0)
-                InvisLastMapVelocity = Vector3.new(0, 0, 0)
-            end
-            task.wait()
-        until (hrp.Position - oldPos.Position).Magnitude < 25 or (tick() - resetStart > 2)
-        Workspace.FallenPartsDestroyHeight = FallenPartsHeightSaved
+                task.wait()
+            until (hRoot.Position - session.startCF.Position).Magnitude < 25 or os.clock() > deadline
+        end
+        if not SpectateConnection and hum then
+            Workspace.CurrentCamera.CameraSubject = (InvisibilityEnabled and InvisOutlineHumanoid) or hum
+        end
     end
 
-    return true
+    FlingSession = nil
+    if not silent and session then
+        Rayfield:Notify({ Title = "Fling", Content = "Fling finished.", Duration = 1.5, Image = "check" })
+    end
 end
 
--- === FALLBACK METHODS ===
-local function SimpleFling(targetPlayer, method, power, duration)
-    local tHrp = targetPlayer.Character and targetPlayer.Character:FindFirstChild("HumanoidRootPart")
-    if not tHrp then return false end
-
-    local char, hrp, hum = GetCharacter()
-    if not char or not hrp or not hum then return false end
-
-    local startCFrame = hrp.CFrame
-    local savedCollide = {}
-    for _, part in pairs(char:GetDescendants()) do
-        if part:IsA("BasePart") then
-            savedCollide[part] = part.CanCollide
-            part.CanCollide = false
-        end
-    end
-
-    local startTime = tick()
-    local hbConn
-
-    local function step()
-        if not hrp or not hrp.Parent or not tHrp or not tHrp.Parent then return end
-        local tCF = tHrp.CFrame
-        if method == "Velocity" then
-            hrp.CFrame = tCF * CFrame.new(0, FlingOffsetY, 0)
-            hrp.Velocity = Vector3.new(power, power, power)
-            hrp.RotVelocity = Vector3.new(power, power, power)
-        elseif method == "CFrame" then
-            hrp.CFrame = tCF * CFrame.new(0, FlingOffsetY, 0) * CFrame.Angles(0, math.rad(math.random(0, 360)), 0)
-            hrp.Velocity = Vector3.new(0, 0, 0)
-            hrp.RotVelocity = Vector3.new(0, power, 0)
-        elseif method == "Network" then
-            hrp.CFrame = tCF
-            hrp.Velocity = Vector3.new(0, 0, 0)
-            hrp.RotVelocity = Vector3.new(0, power * 10, 0)
-        else -- "Spin"
-            hrp.CFrame = tCF * CFrame.new(0, FlingOffsetY, 0) * CFrame.Angles(math.rad(math.random(0, 360)), math.rad(math.random(0, 360)), math.rad(math.random(0, 360)))
-            hrp.RotVelocity = Vector3.new(0, power, 0)
-            hrp.Velocity = Vector3.new(power, power, power)
-        end
-        if InvisibilityEnabled then
-            InvisLastMapCFrame = tCF
-            InvisLastMapVelocity = Vector3.new(0, 0, 0)
-        end
-    end
-
-    if method == "BodyVelocity" then
-        hrp.CFrame = tHrp.CFrame * CFrame.new(0, FlingOffsetY, 0)
-        if InvisibilityEnabled then
-            InvisLastMapCFrame = tHrp.CFrame
-            InvisLastMapVelocity = Vector3.new(0, 0, 0)
-        end
-        local bv = Instance.new("BodyVelocity")
-        bv.Name = "FlingBodyVelocity"
-        bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
-        bv.Velocity = Vector3.new(power, power, power)
-        bv.Parent = hrp
-        local bav = Instance.new("BodyAngularVelocity")
-        bav.Name = "FlingBodyAngularVelocity"
-        bav.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
-        bav.AngularVelocity = Vector3.new(0, power, 0)
-        bav.Parent = hrp
-        task.wait(duration)
-        pcall(function() bv:Destroy() end)
-        pcall(function() bav:Destroy() end)
-    else
-        hbConn = RunService.Heartbeat:Connect(function()
-            if (tick() - startTime > duration) then return end
-            step()
-        end)
-        task.wait(duration)
-        if hbConn then hbConn:Disconnect() end
-    end
-
-    if hrp and hrp.Parent then
-        hrp.Velocity = Vector3.new(0, 0, 0)
-        hrp.RotVelocity = Vector3.new(0, 0, 0)
-        hrp.CFrame = startCFrame
-        if InvisibilityEnabled then
-            InvisLastMapCFrame = startCFrame
-            InvisLastMapVelocity = Vector3.new(0, 0, 0)
-        end
-    end
-
-    for part, canCol in pairs(savedCollide) do
-        if part and part.Parent then
-            part.CanCollide = NoclipEnabled and false or canCol
-        end
-    end
-
-    return true
-end
-
--- === DISPATCHER ===
-local function FlingTargetModel(targetPlayer, methodOverride, powerOverride, durationOverride)
+local function DoFling(targetPlayer, method, power, duration)
     if IsFlinging then return false end
+    if not targetPlayer or targetPlayer == LocalPlayer then return false end
 
-    local method = methodOverride or FlingMethod
-    local power = powerOverride or FlingPower
-    local duration = durationOverride or FlingDuration
+    local char, hRoot, hum = GetCharacter()
+    if not char or not hRoot or not hum then
+        Rayfield:Notify({ Title = "Fling", Content = "Character not ready!", Duration = 2, Image = "x" })
+        return false
+    end
 
-    if not targetPlayer or not targetPlayer.Character then return false end
+    local tChar = targetPlayer.Character
+    local anchor, tHum = GetFlingAnchor(tChar)
+    if not anchor then
+        Rayfield:Notify({ Title = "Fling", Content = (targetPlayer.Name or "Target") .. " cannot be flung right now.", Duration = 2, Image = "x" })
+        return false
+    end
+
+    method = method or FlingMethod
+    power = power or FlingPower
+    duration = math.clamp(duration or FlingDuration, 0.2, 15)
+
+    -- scale so the default slider value reproduces the proven magnitudes
+    local lin, ang
+    if method == "Classic" then
+        lin, ang = power * 900, power * 9000
+    else
+        lin, ang = power * 10, power * 100
+    end
 
     IsFlinging = true
-    local ok
-    if method == "Classic" then
-        ok = SkidFling(targetPlayer, duration)
-    else
-        ok = SimpleFling(targetPlayer, method, power, duration)
+    FlingSession = {
+        savedHeight = Workspace.FallenPartsDestroyHeight,
+        startCF = (hRoot.AssemblyLinearVelocity.Magnitude < 50) and hRoot.CFrame or nil,
+        method = method,
+    }
+
+    -- knife must be in hand or the pin does not kill
+    local knife = char:FindFirstChild("Knife") or (LocalPlayer.Backpack and LocalPlayer.Backpack:FindFirstChild("Knife"))
+    if knife and knife.Parent ~= char then knife.Parent = char end
+    if knife then pcall(function() knife:Activate() end) end
+
+    Workspace.FallenPartsDestroyHeight = 0 / 0
+    SetFlingCollision(char, true)
+
+    if not SpectateConnection and not InvisibilityEnabled then
+        Workspace.CurrentCamera.CameraSubject = tHum or anchor
     end
-    IsFlinging = false
-    return ok
+    pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, false) end)
+
+    if method == "BodyVelocity" then
+        local bv = Instance.new("BodyVelocity")
+        bv.Name = "FlingBV"
+        bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+        bv.Velocity = Vector3.zero
+        bv.Parent = hRoot
+        local bav = Instance.new("BodyAngularVelocity")
+        bav.Name = "FlingBAV"
+        bav.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+        bav.AngularVelocity = Vector3.zero
+        bav.Parent = hRoot
+    end
+
+    local session = FlingSession
+    local deadline = os.clock() + duration
+    local angle = 0
+
+    while IsFlinging and os.clock() < deadline and hRoot.Parent and anchor.Parent do
+        local liveHum = tChar:FindFirstChildOfClass("Humanoid")
+        if not liveHum or liveHum.Health <= 0 then break end
+
+        angle = (angle + 100) % 360
+        local mv = liveHum.MoveDirection * math.min(anchor.AssemblyLinearVelocity.Magnitude / 1.25, 60)
+        local spin = CFrame.Angles(math.rad(angle), 0, 0)
+
+        if method == "Classic" then
+            FlingHit(char, hRoot, anchor, CFrame.new(0, 1.5, 0) + mv, spin, lin, ang) task.wait()
+            FlingHit(char, hRoot, anchor, CFrame.new(0, -1.5, 0) + mv, spin, lin, ang) task.wait()
+            FlingHit(char, hRoot, anchor, CFrame.new(0, 1.5, 0) + mv, spin, lin, ang) task.wait()
+            FlingHit(char, hRoot, anchor, CFrame.new(0, -1.5, 0) + mv, spin, lin, ang) task.wait()
+            FlingHit(char, hRoot, anchor, CFrame.new(0, 1.5, 0) + mv, spin, lin, ang) task.wait()
+            FlingHit(char, hRoot, anchor, CFrame.new(0, -1.5, 0) + mv, spin, lin, ang) task.wait()
+        elseif method == "Spin" then
+            local r = CFrame.Angles(math.rad(math.random(0, 360)), math.rad(math.random(0, 360)), math.rad(angle))
+            FlingHit(char, hRoot, anchor, CFrame.new(0, FlingOffsetY, 0) + mv, r, lin, ang) task.wait()
+        elseif method == "Velocity" then
+            FlingHit(char, hRoot, anchor, CFrame.new(0, FlingOffsetY, 0) + mv, spin, lin, ang) task.wait()
+        elseif method == "CFrame" then
+            local off = CFrame.new(math.random(-20, 20) / 10, FlingOffsetY, math.random(-20, 20) / 10) + mv
+            local r = CFrame.Angles(math.rad(math.random(0, 360)), math.rad(angle), 0)
+            FlingHit(char, hRoot, anchor, off, r, lin, ang) task.wait()
+        elseif method == "BodyVelocity" then
+            FlingHit(char, hRoot, anchor, CFrame.new(0, FlingOffsetY, 0) + mv, spin, lin, ang) task.wait()
+        else -- Network: fewer pin writes, let replication carry the velocity
+            FlingHit(char, hRoot, anchor, CFrame.new(0, FlingOffsetY, 0), spin, lin, ang) task.wait(0.1)
+        end
+    end
+
+    if FlingSession == session then
+        EndFling(session)
+    end
+    return true
+end
+
+local function FlingTargetModel(targetPlayer, methodOverride, powerOverride, durationOverride)
+    return DoFling(targetPlayer, methodOverride, powerOverride, durationOverride)
+end
+
+local function StopFling(silent)
+    if IsFlinging or FlingSession then
+        EndFling(FlingSession, silent)
+    else
+        local char, hRoot = GetCharacter()
+        if char then SetFlingCollision(char, false) end
+        if hRoot and hRoot.Parent then
+            ZeroAssembly(char)
+            hRoot.AssemblyLinearVelocity = Vector3.zero
+            hRoot.AssemblyAngularVelocity = Vector3.zero
+        end
+    end
 end
 
 -- ---------------------------------------------------------------
--- NEW FLING FEATURES
+-- FEATURES
 -- ---------------------------------------------------------------
 
 local function FlingAllPlayers()
-    local list = GetOtherPlayersList()
+    local list = GetOtherPlayersList(true)
     if #list == 0 then
         Rayfield:Notify({ Title = "Fling All", Content = "No players to fling!", Duration = 3, Image = "x" })
         return
     end
+    Rayfield:Notify({ Title = "Fling All", Content = "Flinging " .. #list .. " player(s), one at a time.", Duration = 3, Image = "skull" })
     task.spawn(function()
         for _, plr in pairs(list) do
             if plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
-                FlingTargetModel(plr, FlingMethod, FlingPower, FlingDuration)
+                DoFling(plr, FlingMethod, FlingPower, FlingDuration)
             end
+            task.wait(0.1)
         end
     end)
-    Rayfield:Notify({ Title = "Fling All", Content = "Flinging " .. #list .. " player(s)!", Duration = 3, Image = "skull" })
 end
 
 local function FlingNearestPlayer()
@@ -1125,14 +1171,14 @@ local function FlingNearestPlayer()
     if not hrp then return end
     local myPos = (InvisibilityEnabled and InvisLastMapCFrame) and InvisLastMapCFrame.Position or hrp.Position
     local best, bestDist = nil, math.huge
-    for _, plr in pairs(GetOtherPlayersList()) do
+    for _, plr in pairs(GetOtherPlayersList(true)) do
         local tHrp = plr.Character.HumanoidRootPart
         local d = (tHrp.Position - myPos).Magnitude
         if d < bestDist then best, bestDist = plr, d end
     end
     if best then
-        task.spawn(function() FlingTargetModel(best) end)
         Rayfield:Notify({ Title = "Fling", Content = "Flung nearest: " .. best.Name .. " (" .. math.floor(bestDist) .. "m)", Duration = 3, Image = "skull" })
+        task.spawn(function() DoFling(best) end)
     else
         Rayfield:Notify({ Title = "Fling", Content = "No players found!", Duration = 3, Image = "x" })
     end
@@ -1148,12 +1194,16 @@ local function StartFlingLoop()
             if FlingLoopTargetName ~= "" and FlingLoopTargetName ~= "All Players" then
                 local t = Players:FindFirstChild(FlingLoopTargetName)
                 if t and t.Character and t.Character:FindFirstChild("HumanoidRootPart") then
-                    FlingTargetModel(t, FlingMethod, FlingPower, FlingLoopInterval)
+                    DoFling(t, FlingMethod, FlingPower, FlingLoopInterval)
                 end
             else
-                for _, plr in pairs(GetOtherPlayersList()) do
+                for _, plr in pairs(GetOtherPlayersList(true)) do
                     if not FlingLoopEnabled then break end
-                    FlingTargetModel(plr, FlingMethod, FlingPower, FlingLoopInterval)
+                    local before = os.clock()
+                    if DoFling(plr, FlingMethod, FlingPower, FlingLoopInterval) then
+                        -- never let one target eat the whole cycle
+                        task.wait(math.max(0, FlingLoopInterval - (os.clock() - before)))
+                    end
                 end
             end
             task.wait(0.05)
@@ -1171,28 +1221,11 @@ end
 
 local function ForceStopFling()
     StopFlingLoop()
-    IsFlinging = false
-
-    local char, hrp = GetCharacter()
-    if hrp then
-        for _, m in pairs(hrp:GetChildren()) do
-            if (m:IsA("BodyVelocity") and m.Name == "FlingBodyVelocity") or (m:IsA("BodyVelocity") and m.Name == "FlingBV") then m:Destroy() end
-            if m:IsA("BodyAngularVelocity") and m.Name == "FlingBodyAngularVelocity" then m:Destroy() end
-        end
-        hrp.Velocity = Vector3.new(0, 0, 0)
-        hrp.RotVelocity = Vector3.new(0, 0, 0)
-        if InvisibilityEnabled and InvisLastMapCFrame then
-            hrp.CFrame = InvisLastMapCFrame
-        end
-    end
-    RestoreFlingCollision(char)
-    if FallenPartsHeightSaved then
-        Workspace.FallenPartsDestroyHeight = FallenPartsHeightSaved
-    end
+    StopFling(true)
     Rayfield:Notify({ Title = "Fling", Content = "Force stopped fling & reset character!", Duration = 3, Image = "check" })
 end
 
--- Click Fling Tool (interactive tool + player highlighting)
+-- Click Fling Tool
 local function ClearClickFlingHighlights()
     for _, hl in pairs(ClickFlingHighlights) do
         if hl and hl.Parent then hl:Destroy() end
@@ -1233,11 +1266,13 @@ local function StartClickFling()
     end
 
     ClickFlingConnection = tool.Activated:Connect(function()
+        local char2 = LocalPlayer.Character
+        if not char2 then return end
         local mouse = LocalPlayer:GetMouse()
         local unitRay = Workspace.CurrentCamera:ScreenPointToRay(mouse.X, mouse.Y)
         local params = RaycastParams.new()
         params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = { char }
+        params.FilterDescendantsInstances = { char2 }
         local result = Workspace:Raycast(unitRay.Origin, unitRay.Direction * 2000, params)
 
         local targetPlr = nil
@@ -1247,7 +1282,7 @@ local function StartClickFling()
         end
 
         if targetPlr and targetPlr ~= LocalPlayer then
-            task.spawn(function() FlingTargetModel(targetPlr) end)
+            task.spawn(function() DoFling(targetPlr) end)
         else
             Rayfield:Notify({ Title = "Click Fling", Content = "No player under cursor!", Duration = 2, Image = "x" })
         end
@@ -1265,28 +1300,25 @@ local function StopClickFling()
     ClickFlingTool = nil
 end
 
--- Touch fling (auto fling on contact)
 local function StartTouchFling()
     if TouchFlingConnection then TouchFlingConnection:Disconnect() end
     TouchFlingConnection = RunService.Heartbeat:Connect(function()
-        if not TouchFlingEnabled then return end
-        if IsFlinging then return end
+        if not TouchFlingEnabled or IsFlinging then return end
+        if os.clock() < NextTouchFling then return end
         local char, hrp = GetCharacter()
         if not hrp then return end
         local myPos = (InvisibilityEnabled and InvisLastMapCFrame) and InvisLastMapCFrame.Position or hrp.Position
-        for _, plr in pairs(Players:GetPlayers()) do
-            if plr ~= LocalPlayer and plr.Character then
-                local tHrp = plr.Character:FindFirstChild("HumanoidRootPart")
-                local tHum = plr.Character:FindFirstChild("Humanoid")
-                if tHrp and tHum and tHum.Health > 0 and (myPos - tHrp.Position).Magnitude <= 5 then
-                    task.spawn(function() FlingTargetModel(plr, FlingMethod, FlingPower, math.min(FlingDuration, 1)) end)
-                end
+        for _, plr in pairs(GetOtherPlayersList(true)) do
+            local tHrp = plr.Character.HumanoidRootPart
+            if tHrp and (myPos - tHrp.Position).Magnitude <= 5 then
+                NextTouchFling = os.clock() + TouchFlingCooldown
+                task.spawn(function() DoFling(plr, FlingMethod, FlingPower, math.min(FlingDuration, 1)) end)
+                break
             end
         end
     end)
 end
 
--- Anti-Fling (protect yourself)
 local function StartAntiFling()
     if AntiFlingConnection then AntiFlingConnection:Disconnect() end
     AntiFlingConnection = RunService.Heartbeat:Connect(function()
@@ -1294,15 +1326,16 @@ local function StartAntiFling()
         if FlyEnabled or IsFlinging then return end
         local char, hrp = GetCharacter()
         if not hrp then return end
-        local vel = hrp.AssemblyLinearVelocity or hrp.Velocity
-        if vel.Magnitude > AntiFlingThreshold then
-            hrp.Velocity = Vector3.new(0, 0, 0)
-            hrp.RotVelocity = Vector3.new(0, 0, 0)
+        if hrp.AssemblyLinearVelocity.Magnitude > AntiFlingThreshold then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            if InvisibilityEnabled and InvisLastMapCFrame then
+                hrp.CFrame = InvisLastMapCFrame
+            end
         end
     end)
 end
 
--- Character boost (higher density = stronger flings)
 local function SetCharacterBoost(enabled)
     local char = LocalPlayer.Character
     if not char then return end
@@ -1325,11 +1358,11 @@ local function KillMurdererAnywhere()
         Rayfield:Notify({ Title = "Error", Content = "No Murderer found in server!", Duration = 3, Image = "x" })
         return
     end
-
-    local success = FlingTargetModel(Roles.Murderer)
-    if success then
-        Rayfield:Notify({ Title = "Murderer Eliminated", Content = "Fling-killed Murderer from distance!", Duration = 3, Image = "skull" })
-    end
+    task.spawn(function()
+        if DoFling(Roles.Murderer) then
+            Rayfield:Notify({ Title = "Murderer Eliminated", Content = "Fling-killed Murderer from distance!", Duration = 3, Image = "skull" })
+        end
+    end)
 end
 
 local function KillSheriffAnywhere()
@@ -1339,11 +1372,11 @@ local function KillSheriffAnywhere()
         Rayfield:Notify({ Title = "Error", Content = "No Sheriff/Hero found in server!", Duration = 3, Image = "x" })
         return
     end
-
-    local success = FlingTargetModel(targetSheriff)
-    if success then
-        Rayfield:Notify({ Title = "Sheriff Eliminated", Content = "Fling-killed Sheriff from distance!", Duration = 3, Image = "skull" })
-    end
+    task.spawn(function()
+        if DoFling(targetSheriff) then
+            Rayfield:Notify({ Title = "Sheriff Eliminated", Content = "Fling-killed Sheriff from distance!", Duration = 3, Image = "skull" })
+        end
+    end)
 end
 
 RunService.Heartbeat:Connect(function()
@@ -1496,7 +1529,7 @@ local function FlingPlayer(targetName)
         Rayfield:Notify({ Title = "Error", Content = "Target player missing!", Duration = 3, Image = "x" })
         return
     end
-    FlingTargetModel(target)
+    task.spawn(function() DoFling(target) end)
 end
 
 local function SpectatePlayer(targetName)
@@ -2145,6 +2178,13 @@ CombatTab:CreateToggle({
     end,
 })
 
+CombatTab:CreateToggle({
+    Name = "  ↳ Only grab when unarmed",
+    CurrentValue = true,
+    Flag = "AutoGrabUnarmedToggle",
+    Callback = function(Value) AutoGrabOnlyIfUnarmed = Value end,
+})
+
 CombatTab:CreateButton({
     Name = "Instant Teleport to Dropped Gun",
     Callback = function()
@@ -2181,6 +2221,11 @@ CombatTab:CreateDropdown({
             FlingMethod = Option or "Classic"
         end
     end,
+})
+
+CombatTab:CreateParagraph({
+    Title = "Fling Methods",
+    Content = "Classic: proven SkidFling, best overall.\nSpin: heavy rotation, good vs moving targets.\nVelocity: raw speed, no spin.\nCFrame: jittery pin, beats some anti-fling.\nBodyVelocity: constraint-driven, smoothest.\nNetwork: least writes, best on high ping."
 })
 
 CombatTab:CreateSlider({
@@ -2626,6 +2671,8 @@ LocalPlayer.CharacterAdded:Connect(function(char)
     InvisLastMapVelocity = Vector3.new(0, 0, 0)
     InvisSkyCFrame = nil
     IsFlinging = false
+    FlingSession = nil
+    AutoGrabAnnounced = false
 
     task.wait(0.5)
     local hrp = char:WaitForChild("HumanoidRootPart")
