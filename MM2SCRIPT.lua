@@ -1,5 +1,6 @@
 -- MM2 Ultimate Script - By HelloCCPD
--- Updated: Fling core v2 - platform-stand + solid-root pin, all 7 variants rebuilt. Auto-grab gun rebuilt with touch interests.
+-- Updated: Fling core v3.1 - asymmetric (Stepped = pin+inject, Heartbeat = pin+freeze).
+-- You are teleported, never launched. Auto-grab gun rebuilt with touch interests.
 
 local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
 
@@ -37,6 +38,7 @@ local FlingMethod = "Classic"       -- Classic | Orbit | CFrame | Velocity | Ang
 local FlingPower = 100000           -- 100k == canonical launch speed
 local FlingDuration = 2
 local FlingOffsetY = -1.5
+local FlingReturnHome = false       -- land back where you started instead of where you drifted
 local FlingLoopEnabled = false
 local FlingLoopTargetName = "All Players"
 local FlingLoopThread = nil
@@ -151,7 +153,7 @@ local MiscTab = Window:CreateTab("⚙️ Settings", "settings")
 -- Notification
 Rayfield:Notify({
     Title = "MM2 Ultimate Loaded!",
-    Content = "Fling engine & auto-grab rewritten!",
+    Content = "Fling core v3.1 (asymmetric) + auto-grab rewritten!",
     Duration = 6.5,
     Image = "check",
 })
@@ -912,20 +914,27 @@ local function TriggerKnifeAttack(targetChar)
 end
 
 -- ---------------------------------------------------------------
--- FLING CORE (v2 - working)
--- Mechanism: platform-stand the humanoid so its state machine stops
--- fighting us, drop limb collision but KEEP the HumanoidRootPart
--- solid, then hard-pin the HRP into the target every frame while
--- injecting velocity. The solid HRP overlapping theirs is what makes
--- the solver eject them; the pin is what makes MM2's server-side
--- knife touch land. Each variant only changes how the force is
--- delivered - the pin never changes.
+-- FLING CORE v3.1 (asymmetric)
+-- Stepped   = pin + inject  (creates the overlap that ejects them)
+-- Heartbeat = pin + freeze  (deletes the overlap's effect on us)
+-- Our velocity is wiped at both ends of every frame, so we cannot
+-- be flung: we are teleported, never launched.
 -- ---------------------------------------------------------------
 
 local FlingMethods = {"Classic", "Orbit", "CFrame", "Velocity", "Angular", "Weld", "Network"}
 
 local FlingMethodSet = {}
 for _, m in pairs(FlingMethods) do FlingMethodSet[m] = true end
+
+local Fling = {
+    active = false, token = 0, tick = 0,
+    anchor = nil, targetPlayer = nil,
+    returnCF = nil, launched = false, fastFrames = 0,
+    pre = nil, post = nil, weld = nil, bv = nil, bav = nil,
+    offsets = CFrame.new(), lin = Vector3.zero, ang = Vector3.zero,
+    mode = "Classic", power = 100000,
+    savedFallen = -500, savedHipHeight = nil, savedAutoRotate = true,
+}
 
 local function GetOtherPlayersList(requireAlive)
     local list = {}
@@ -941,12 +950,12 @@ local function GetOtherPlayersList(requireAlive)
 end
 
 local function GetFlingAnchor(tChar)
-    if not tChar or not tChar.Parent then return nil, nil end
+    if not tChar or not tChar.Parent then return nil end
     local tHum = tChar:FindFirstChildOfClass("Humanoid")
-    if tHum and tHum.Health <= 0 then return nil, nil end
+    if tHum and tHum.Health <= 0 then return nil end
     local tRoot = (tHum and tHum.RootPart) or tChar:FindFirstChild("HumanoidRootPart") or tChar:FindFirstChild("Head")
-    if not tRoot or not tRoot.Parent then return nil, nil end
-    return tRoot, tHum
+    if not tRoot or not tRoot.Parent or not tRoot:IsA("BasePart") then return nil end
+    return tRoot
 end
 
 local function ZeroAssembly(char)
@@ -959,12 +968,23 @@ local function ZeroAssembly(char)
     end
 end
 
+local function GroundCF(cf)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local char = LocalPlayer.Character
+    params.FilterDescendantsInstances = char and { char } or {}
+    local res = Workspace:Raycast(cf.Position + Vector3.new(0, 12, 0), Vector3.new(0, -4000, 0), params)
+    if res then
+        return CFrame.new(res.Position + Vector3.new(0, 3.5, 0)) * (cf - cf.Position)
+    end
+    return cf
+end
+
 local function SetFlingCollision(char, hRoot, during)
     if not char then return end
     for _, p in pairs(char:GetDescendants()) do
         if p:IsA("BasePart") then
             if during then
-                -- limbs ghosted, root solid: the root is the only collider we want
                 p.CanCollide = (p == hRoot)
             else
                 p.CanCollide = not NoclipEnabled
@@ -977,52 +997,21 @@ end
 local function EnterFlingState(hum)
     if not hum then return end
     pcall(function()
+        Fling.savedHipHeight = hum.HipHeight
+        Fling.savedAutoRotate = hum.AutoRotate
+        hum.AutoRotate = false
         hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
         hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
         hum:SetStateEnabled(Enum.HumanoidStateType.Seated, false)
+        hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
         hum.PlatformStand = true
         hum:ChangeState(Enum.HumanoidStateType.PlatformStanding)
     end)
 end
 
-local function ExitFlingState(hum)
-    if not hum then return end
-    pcall(function()
-        hum.PlatformStand = false
-        hum:ChangeState(Enum.HumanoidStateType.GettingUp)
-        hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, true)
-        hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
-        hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
-    end)
-end
-
-local function PinTo(char, hRoot, cf, viaPivot)
-    if hRoot.Parent then hRoot.CFrame = cf end
-    if viaPivot and char.Parent then
-        pcall(function() char:PivotTo(cf) end)
-    end
-end
-
-local function PushVelocity(hRoot, lin, ang, mode)
-    local bv = hRoot:FindFirstChild("FlingBV")
-    local bav = hRoot:FindFirstChild("FlingBAV")
-    local linV, angV
-    if mode == "Y" then
-        linV, angV = Vector3.new(0, lin, 0), Vector3.new(0, ang, 0)
-    elseif mode == "Angular" then
-        linV, angV = Vector3.zero, Vector3.new(ang, ang, ang)
-    elseif mode == "Diag" then
-        linV, angV = Vector3.new(lin, lin, lin), Vector3.new(ang, ang, 0)
-    else
-        linV, angV = Vector3.zero, Vector3.zero
-    end
-    if bv then bv.Velocity = linV else hRoot.AssemblyLinearVelocity = linV end
-    if bav then bav.AngularVelocity = angV else hRoot.AssemblyAngularVelocity = angV end
-end
-
 local function TouchKnifeWith(char, targetRoot)
-    if typeof(firetouchinterest) ~= "function" or not targetRoot then return end
-    local knife = char:FindFirstChild("Knife")
+    if typeof(firetouchinterest) ~= "function" or not targetRoot or not targetRoot.Parent then return end
+    local knife = char and char:FindFirstChild("Knife")
     local handle = knife and knife:FindFirstChild("Handle")
     if not handle then return end
     pcall(function()
@@ -1031,56 +1020,204 @@ local function TouchKnifeWith(char, targetRoot)
     end)
 end
 
-local function EndFling(session, silent)
-    IsFlinging = false
-    local char, hRoot, hum = GetCharacter()
+local function ApplyVel(hRoot, lin, ang)
+    if Fling.bv then Fling.bv.Velocity = lin else hRoot.AssemblyLinearVelocity = lin end
+    if Fling.bav then Fling.bav.AngularVelocity = ang else hRoot.AssemblyAngularVelocity = ang end
+end
 
-    if session and session.weld and session.weld.Parent then
-        session.weld:Destroy()
+local FlingModes = {}
+
+FlingModes.Classic = function(tick)
+    local y = (tick % 2 == 1) and 2.5 or -2.5
+    return CFrame.new(0, y, 0) * CFrame.Angles(math.rad(tick * 45), 0, 0),
+        Vector3.new(0, Fling.power, 0), Vector3.new(0, Fling.power * 2, 0)
+end
+
+FlingModes.Orbit = function(tick)
+    local a = math.rad(tick * 60)
+    return CFrame.new(math.cos(a) * 3, 0.5, math.sin(a) * 3) * CFrame.Angles(a, a * 2, a),
+        Vector3.zero, Vector3.new(Fling.power * 8, Fling.power * 8, Fling.power * 8)
+end
+
+FlingModes.CFrame = function(tick)
+    return CFrame.new((math.random() - 0.5) * 5, (tick % 2 == 1) and 3 or -3, (math.random() - 0.5) * 5)
+        * CFrame.Angles(math.rad(math.random(0, 360)), math.rad(tick * 90), math.rad(math.random(0, 360))),
+        Vector3.zero, Vector3.zero
+end
+
+FlingModes.Velocity = function(tick)
+    return CFrame.new(0, 2, 0),
+        Vector3.new(Fling.power * 0.6, Fling.power * 0.6, Fling.power * 0.6), Vector3.zero
+end
+
+FlingModes.Angular = function(tick)
+    return CFrame.new(0, 2.5, 0),
+        Vector3.zero, Vector3.new(Fling.power * 10, Fling.power * 10, Fling.power * 10)
+end
+
+FlingModes.Weld = function(tick)
+    return CFrame.new(0, 2, 0),
+        Vector3.new(Fling.power * 0.35, Fling.power * 0.35, Fling.power * 0.35),
+        Vector3.new(Fling.power, Fling.power, Fling.power)
+end
+
+FlingModes.Network = function(tick)
+    return CFrame.new(0, (tick % 3 == 0) and 2.5 or -1.5, 0),
+        Vector3.new(0, Fling.power, 0), Vector3.new(0, Fling.power, 0)
+end
+
+local function ResolveAnchor()
+    local tp = Fling.targetPlayer
+    if not tp then return nil end
+    local root = GetFlingAnchor(tp.Character)
+    if root then Fling.anchor = root end
+    local a = Fling.anchor
+    if a and a.Parent then return a end
+    return nil
+end
+
+local function FlingPreStep()
+    if not Fling.active or Fling.launched then return end
+    local char, hRoot = GetCharacter()
+    if not char or not hRoot then return end
+    local anchor = ResolveAnchor()
+    if not anchor then return end
+
+    Fling.tick += 1
+    local off, lin, ang = FlingModes[Fling.mode](Fling.tick)
+    Fling.offsets, Fling.lin, Fling.ang = off, lin, ang
+
+    hRoot.CFrame = anchor.CFrame * off
+    ApplyVel(hRoot, lin, ang)
+
+    if Fling.mode == "Weld" and not Fling.weld then
+        local w = Instance.new("WeldConstraint")
+        w.Name = "FlingWeld"
+        w.Part0 = hRoot
+        w.Part1 = anchor
+        w.Parent = hRoot
+        Fling.weld = w
     end
-    if hRoot and hRoot.Parent then
-        for _, c in pairs(hRoot:GetChildren()) do
-            if c.Name == "FlingBV" or c.Name == "FlingBAV" then c:Destroy() end
+end
+
+local function FlingPostStep()
+    if not Fling.active then return end
+    local char, hRoot = GetCharacter()
+    if not char or not hRoot then return end
+    local anchor = ResolveAnchor()
+    if not anchor then return end
+
+    if Fling.launched then
+        local hold = Fling.returnCF or hRoot.CFrame
+        hRoot.CFrame = hold
+        hRoot.AssemblyLinearVelocity = Vector3.zero
+        hRoot.AssemblyAngularVelocity = Vector3.zero
+    else
+        hRoot.CFrame = anchor.CFrame * Fling.offsets
+        -- hand the whole ejection impulse to them, keep none of it
+        hRoot.AssemblyLinearVelocity = Vector3.zero
+        hRoot.AssemblyAngularVelocity = Vector3.zero
+
+        if anchor.AssemblyLinearVelocity.Magnitude > 220 then
+            Fling.fastFrames += 1
+        else
+            Fling.fastFrames = 0
+        end
+        if Fling.fastFrames >= 3 then
+            Fling.launched = true
         end
     end
-    if char then
-        SetFlingCollision(char, hRoot, false)
-        ZeroAssembly(char)
-    end
-    if hum then ExitFlingState(hum) end
 
-    if session then
-        Workspace.FallenPartsDestroyHeight = session.savedHeight
-        if session.startCF and hRoot and hRoot.Parent then
-            local deadline = os.clock() + 2
+    TouchKnifeWith(char, anchor)
+end
+
+local function EndFling(silent)
+    if not Fling.active then return end
+    Fling.active = false
+    Fling.token += 1
+
+    if Fling.pre then Fling.pre:Disconnect() Fling.pre = nil end
+    if Fling.post then Fling.post:Disconnect() Fling.post = nil end
+    if Fling.weld and Fling.weld.Parent then Fling.weld:Destroy() end
+    Fling.weld = nil
+    if Fling.bv and Fling.bv.Parent then Fling.bv:Destroy() end
+    Fling.bv = nil
+    if Fling.bav and Fling.bav.Parent then Fling.bav:Destroy() end
+    Fling.bav = nil
+
+    local char, hRoot, hum = GetCharacter()
+    if char then SetFlingCollision(char, hRoot, false) end
+    if hRoot and hRoot.Parent then
+        hRoot.AssemblyLinearVelocity = Vector3.zero
+        hRoot.AssemblyAngularVelocity = Vector3.zero
+    end
+
+    if hum then
+        pcall(function()
+            hum.PlatformStand = false
+            if Fling.savedHipHeight ~= nil then hum.HipHeight = Fling.savedHipHeight end
+            hum.AutoRotate = Fling.savedAutoRotate
+            hum:SetStateEnabled(Enum.HumanoidStateType.Climbing, true)
+            hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, true)
+            hum:SetStateEnabled(Enum.HumanoidStateType.Seated, true)
+            hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, true)
+            hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+        end)
+    end
+
+    -- land on the floor, never in orbit
+    if hRoot and hRoot.Parent then
+        local base = Fling.returnCF
+        if not FlingReturnHome then base = hRoot.CFrame end
+        local dest = base
+        if base then
+            local ok, grounded = pcall(GroundCF, base)
+            if ok and grounded then dest = grounded end
+        end
+        if dest then
+            local deadline = os.clock() + 1.5
             repeat
                 if not hRoot.Parent then break end
-                local cf = session.startCF * CFrame.new(0, 0.5, 0)
-                hRoot.CFrame = cf
-                if char and char.Parent then pcall(function() char:PivotTo(cf) end) end
-                if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end) end
-                ZeroAssembly(char)
+                hRoot.CFrame = dest
+                if char and char.Parent then pcall(function() char:PivotTo(dest) end) end
+                hRoot.AssemblyLinearVelocity = Vector3.zero
+                hRoot.AssemblyAngularVelocity = Vector3.zero
                 if InvisibilityEnabled then
-                    InvisLastMapCFrame = cf
+                    InvisLastMapCFrame = dest
                     InvisLastMapVelocity = Vector3.zero
                 end
                 task.wait()
-            until (hRoot.Position - session.startCF.Position).Magnitude < 25 or os.clock() > deadline
+            until (hRoot.Position - dest.Position).Magnitude < 6 or os.clock() > deadline
         end
-        if not SpectateConnection and hum then
+    end
+
+    if hum then
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+        if not SpectateConnection then
             Workspace.CurrentCamera.CameraSubject = (InvisibilityEnabled and InvisOutlineHumanoid) or hum
         end
     end
 
+    Workspace.FallenPartsDestroyHeight = Fling.savedFallen
+
+    Fling.anchor = nil
+    Fling.targetPlayer = nil
+    Fling.launched = false
+    Fling.fastFrames = 0
+    Fling.offsets = CFrame.new()
+    Fling.lin = Vector3.zero
+    Fling.ang = Vector3.zero
+    IsFlinging = false
     FlingSession = nil
-    if not silent and session then
+
+    if not silent then
         Rayfield:Notify({ Title = "Fling", Content = "Fling finished.", Duration = 1.5, Image = "check" })
     end
 end
 
-local function DoFling(targetPlayer, method, power, duration)
-    if IsFlinging then return false end
-    if not targetPlayer or targetPlayer == LocalPlayer then return false end
+local function DoFling(targetPlayer, method, power, duration, silent)
+    if Fling.active or IsFlinging then return false end
+    if not targetPlayer or targetPlayer == LocalPlayer or targetPlayer.Name == LocalPlayer.Name then return false end
 
     local char, hRoot, hum = GetCharacter()
     if not char or not hRoot or not hum then
@@ -1088,57 +1225,38 @@ local function DoFling(targetPlayer, method, power, duration)
         return false
     end
 
-    local tChar = targetPlayer.Character
-    local anchor = GetFlingAnchor(tChar)
-    if not anchor then
+    local initialAnchor = GetFlingAnchor(targetPlayer.Character)
+    if not initialAnchor then
         Rayfield:Notify({ Title = "Fling", Content = (targetPlayer.Name or "Target") .. " cannot be flung right now.", Duration = 2, Image = "x" })
         return false
     end
 
     method = method or FlingMethod
     if not FlingMethodSet[method] then method = "Classic" end
-    power = math.clamp(power or FlingPower, 10000, 1000000)
-    duration = math.clamp(duration or FlingDuration, 0.3, 15)
+    power = math.clamp(tonumber(power) or FlingPower, 10000, 1000000)
+    duration = math.clamp(tonumber(duration) or FlingDuration, 0.4, 15)
 
-    -- 100k power == the canonical 100k stud/s launch
-    local lin, ang
-    if method == "Orbit" then
-        lin, ang = power * 0.5, power * 8
-    elseif method == "Angular" then
-        lin, ang = 0, power * 10
-    elseif method == "CFrame" then
-        lin, ang = 0, 0
-    elseif method == "Weld" then
-        lin, ang = power * 0.3, power
-    else
-        lin, ang = power, power * 2
-    end
+    Fling.token += 1
+    local token = Fling.token
 
+    Fling.active = true
     IsFlinging = true
-    local session = {
-        savedHeight = Workspace.FallenPartsDestroyHeight,
-        startCF = (hRoot.AssemblyLinearVelocity.Magnitude < 50) and hRoot.CFrame or nil,
-        method = method,
-        weld = nil,
-    }
-    FlingSession = session
+    FlingSession = true
+    Fling.mode = method
+    Fling.power = power
+    Fling.targetPlayer = targetPlayer
+    Fling.anchor = initialAnchor
+    Fling.tick = 0
+    Fling.launched = false
+    Fling.fastFrames = 0
+    Fling.returnCF = hRoot.CFrame
+    Fling.savedFallen = Workspace.FallenPartsDestroyHeight
 
-    -- watchdog: a thrown error must never leave IsFlinging latched
-    task.delay(duration + 5, function()
-        if FlingSession == session and IsFlinging then EndFling(session, true) end
-    end)
-
-    -- knife has to be in hand or the pin does not kill
+    -- knife must be in hand or the pin never registers as a kill
     local knife = char:FindFirstChild("Knife") or (LocalPlayer.Backpack and LocalPlayer.Backpack:FindFirstChild("Knife"))
-    if knife and knife.Parent ~= char then knife.Parent = char end
-    if knife then pcall(function() knife:Activate() end) end
-
-    Workspace.FallenPartsDestroyHeight = -1e9
-    SetFlingCollision(char, hRoot, true)
-    EnterFlingState(hum)
-
-    if not SpectateConnection and not InvisibilityEnabled then
-        Workspace.CurrentCamera.CameraSubject = anchor
+    if knife then
+        if knife.Parent ~= char then knife.Parent = char end
+        pcall(function() knife:Activate() end)
     end
 
     if method == "Velocity" or method == "Network" then
@@ -1147,76 +1265,66 @@ local function DoFling(targetPlayer, method, power, duration)
         bv.MaxForce = Vector3.new(9e9, 9e9, 9e9)
         bv.Velocity = Vector3.zero
         bv.Parent = hRoot
-    elseif method == "Angular" then
+        Fling.bv = bv
+    end
+    if method == "Angular" then
         local bav = Instance.new("BodyAngularVelocity")
         bav.Name = "FlingBAV"
         bav.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
         bav.AngularVelocity = Vector3.zero
         bav.Parent = hRoot
+        Fling.bav = bav
     end
 
-    local deadline = os.clock() + duration
-    local tick = 0
+    Workspace.FallenPartsDestroyHeight = -1e9
+    SetFlingCollision(char, hRoot, true)
+    EnterFlingState(hum)
 
-    while IsFlinging and os.clock() < deadline do
-        if not hRoot.Parent or not anchor.Parent then break end
-        local liveHum = tChar:FindFirstChildOfClass("Humanoid")
-        if not liveHum or liveHum.Health <= 0 then break end
-        local liveAnchor = liveHum.RootPart or tChar:FindFirstChild("HumanoidRootPart")
-        if not liveAnchor or not liveAnchor.Parent then break end
+    if not SpectateConnection and not InvisibilityEnabled then
+        Workspace.CurrentCamera.CameraSubject = initialAnchor
+    end
 
-        tick += 1
-        local drift = liveHum.MoveDirection * math.min(liveAnchor.AssemblyLinearVelocity.Magnitude / 2, 40)
+    Fling.pre = RunService.Stepped:Connect(FlingPreStep)
+    Fling.post = RunService.Heartbeat:Connect(FlingPostStep)
 
-        if method == "Classic" then
-            local y = (tick % 2 == 1) and 1.5 or -1.5
-            PinTo(char, hRoot, liveAnchor.CFrame * (CFrame.new(0, y, 0) + drift) * CFrame.Angles(math.rad(tick * 45), 0, 0), false)
-            PushVelocity(hRoot, lin, ang, "Y")
-        elseif method == "Orbit" then
-            local a = math.rad(tick * 60)
-            PinTo(char, hRoot, liveAnchor.CFrame * CFrame.new(math.cos(a) * 2.5, 0.5, math.sin(a) * 2.5) * CFrame.Angles(a, a * 2, a), false)
-            PushVelocity(hRoot, lin, ang, "Angular")
-        elseif method == "CFrame" then
-            PinTo(char, hRoot, liveAnchor.CFrame * CFrame.new(
-                (math.random() - 0.5) * 4,
-                (tick % 2 == 1) and 1.5 or -1.5,
-                (math.random() - 0.5) * 4
-            ) * CFrame.Angles(math.rad(math.random(0, 360)), math.rad(tick * 90), 0), true)
-            ZeroAssembly(char)
-        elseif method == "Velocity" then
-            PinTo(char, hRoot, liveAnchor.CFrame + drift, false)
-            PushVelocity(hRoot, lin, ang, "Diag")
-        elseif method == "Angular" then
-            PinTo(char, hRoot, liveAnchor.CFrame * (CFrame.new(0, 1.5, 0) + drift), false)
-            PushVelocity(hRoot, 0, ang, "Angular")
-        elseif method == "Weld" then
-            PinTo(char, hRoot, liveAnchor.CFrame * CFrame.new(0, 1.5, 0), false)
-            if not session.weld then
-                local weld = Instance.new("WeldConstraint")
-                weld.Name = "FlingWeld"
-                weld.Part0 = hRoot
-                weld.Part1 = liveAnchor
-                weld.Parent = hRoot
-                session.weld = weld
+    -- driver: verification, escalation, deadline. Never blocks the caller.
+    task.spawn(function()
+        local startPos = initialAnchor.Position
+        local attempts = 0
+        local passEnd = os.clock() + duration
+
+        while Fling.active and token == Fling.token do
+            if not GetCharacter() then break end
+            local anchor = ResolveAnchor()
+            if not anchor then break end
+            local tChar = targetPlayer.Character
+            local tHum = tChar and tChar:FindFirstChildOfClass("Humanoid")
+            if not tHum then break end
+
+            if os.clock() >= passEnd then
+                local moved = (anchor.Position - startPos).Magnitude
+                if moved > 40 or tHum.Health <= 0 then break end
+                attempts += 1
+                if attempts > 3 then break end
+                Fling.power = math.min(Fling.power * 2, 1000000)
+                Fling.launched = false
+                Fling.fastFrames = 0
+                Fling.tick = 0
+                startPos = anchor.Position
+                passEnd = os.clock() + math.min(duration * 1.5, 6)
             end
-            PushVelocity(hRoot, lin, ang, "Diag")
-        else -- Network: fewest writes, let replication carry the burst
-            PinTo(char, hRoot, liveAnchor.CFrame * CFrame.new(0, 1.5, 0), false)
-            PushVelocity(hRoot, lin, ang, "Y")
+
+            task.wait(0.1)
         end
 
-        TouchKnifeWith(char, liveAnchor)
+        if token ~= Fling.token then return end
+        EndFling(silent)
+    end)
 
-        if method == "Network" then task.wait(0.1) else task.wait() end
-    end
+    task.delay(duration * 5 + 8, function()
+        if token == Fling.token and Fling.active then EndFling(true) end
+    end)
 
-    -- final burst so the server definitely sees the launch, then settle
-    if hRoot.Parent then
-        PushVelocity(hRoot, lin, ang, "Diag")
-    end
-    task.wait(0.12)
-
-    if FlingSession == session then EndFling(session) end
     return true
 end
 
@@ -1225,14 +1333,12 @@ local function FlingTargetModel(targetPlayer, methodOverride, powerOverride, dur
 end
 
 local function StopFling(silent)
-    if IsFlinging or FlingSession then
-        EndFling(FlingSession, silent)
+    if Fling.active then
+        EndFling(silent)
     else
         local char, hRoot = GetCharacter()
         if char then SetFlingCollision(char, hRoot, false) end
-        if hRoot and hRoot.Parent then
-            ZeroAssembly(char)
-        end
+        if hRoot and hRoot.Parent then ZeroAssembly(char) end
     end
 end
 
@@ -1251,6 +1357,7 @@ local function FlingAllPlayers()
         for _, plr in pairs(list) do
             if plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
                 DoFling(plr, FlingMethod, FlingPower, FlingDuration)
+                while Fling.active do task.wait(0.1) end
             end
             task.wait(0.1)
         end
@@ -1286,15 +1393,13 @@ local function StartFlingLoop()
                 local t = Players:FindFirstChild(FlingLoopTargetName)
                 if t and t.Character and t.Character:FindFirstChild("HumanoidRootPart") then
                     DoFling(t, FlingMethod, FlingPower, FlingLoopInterval)
+                    while Fling.active and FlingLoopEnabled do task.wait(0.1) end
                 end
             else
                 for _, plr in pairs(GetOtherPlayersList(true)) do
                     if not FlingLoopEnabled then break end
-                    local before = os.clock()
-                    if DoFling(plr, FlingMethod, FlingPower, FlingLoopInterval) then
-                        -- never let one target eat the whole cycle
-                        task.wait(math.max(0, FlingLoopInterval - (os.clock() - before)))
-                    end
+                    DoFling(plr, FlingMethod, FlingPower, FlingLoopInterval)
+                    while Fling.active and FlingLoopEnabled do task.wait(0.1) end
                 end
             end
             task.wait(0.05)
@@ -1945,13 +2050,13 @@ end
 local NoclipConnection
 local function EnableNoclip()
     NoclipConnection = RunService.Stepped:Connect(function()
-        if NoclipEnabled then
-            local char = LocalPlayer.Character
-            if char then
-                for _, part in pairs(char:GetDescendants()) do
-                    if part:IsA("BasePart") then
-                        part.CanCollide = false
-                    end
+        if not NoclipEnabled then return end
+        if IsFlinging then return end
+        local char = LocalPlayer.Character
+        if char then
+            for _, part in pairs(char:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    part.CanCollide = false
                 end
             end
         end
@@ -2317,7 +2422,7 @@ CombatTab:CreateDropdown({
 
 CombatTab:CreateParagraph({
     Title = "Fling Methods",
-    Content = "Classic: alternating vertical pin, best overall.\nOrbit: circles the target, breaks tracking.\nCFrame: pure jitter, beats velocity blockers.\nVelocity: straight diagonal shove, no spin.\nAngular: spin-only, good vs grounded targets.\nWeld: constraint-driven, stickiest.\nNetwork: fewest writes, best on high ping."
+    Content = "CFrame: pure positional jitter, most reliable vs any state.\nClassic: alternating vertical pin, strong overall.\nOrbit: circles the target, breaks tracking.\nVelocity: straight diagonal shove, no spin.\nAngular: spin-only, good vs grounded targets.\nWeld: constraint-driven, stickiest.\nNetwork: fewest writes, best on high ping.\n\nYou are never launched - your velocity is wiped every frame."
 })
 
 CombatTab:CreateSlider({
@@ -2458,6 +2563,13 @@ CombatTab:CreateToggle({
         CharacterBoostEnabled = Value
         SetCharacterBoost(Value)
     end,
+})
+
+CombatTab:CreateToggle({
+    Name = "Return To Start After Fling",
+    CurrentValue = false,
+    Flag = "FlingReturnHomeToggle",
+    Callback = function(Value) FlingReturnHome = Value end,
 })
 
 CombatTab:CreateButton({
@@ -2762,8 +2874,7 @@ LocalPlayer.CharacterAdded:Connect(function(char)
     InvisLastMapCFrame = nil
     InvisLastMapVelocity = Vector3.new(0, 0, 0)
     InvisSkyCFrame = nil
-    IsFlinging = false
-    FlingSession = nil
+    StopFling(true)
     AutoGrabAnnounced = false
 
     task.wait(0.5)
